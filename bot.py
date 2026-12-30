@@ -142,9 +142,10 @@ class MockTransport:
                          "cash": str(self.equity)}
         if method == "GET" and path.startswith("/v1/positions"):
             return 200, {"items": [
-                {"symbol": symbol, "asset_class": "perp",
+                {"symbol": symbol, "asset_class": "crypto",
                  "qty": "1" if fnum(p.get("market_value")) >= 0 else "-1",
-                 "market_value": str(abs(fnum(p.get("market_value"))))}
+                 # Venue: market_value bertanda, short negatif.
+                 "market_value": str(fnum(p.get("market_value")))}
                 for symbol, p in self.positions.items()
                 if fnum(p.get("market_value"))]}
         if method == "GET":
@@ -196,8 +197,13 @@ class Bot:
             if isinstance(pos_resp, dict) else []
         if isinstance(raw, dict):
             raw = [{"symbol": s, **p} for s, p in raw.items()]
+        # market_value venue SUDAH bertanda (short negatif, terverifikasi
+        # live 2026-12-30: HYPE qty -2519 market_value -164373).
+        # Mengalikannya lagi dengan tanda qty membalik short jadi long
+        # semu, bot menjual tiap tick sampai short membengkak ~160rb
+        # per simbol dan sell berikutnya ditolak 422 order_refused
+        # karena buying power margin habis. Baca apa adanya.
         return {p["symbol"]: fnum(p.get("market_value"))
-                * (1 if fnum(p.get("qty")) >= 0 else -1)
                 for p in raw if isinstance(p, dict) and p.get("symbol")}
 
     def _place(self, symbol, side, notional, results):
@@ -224,6 +230,11 @@ class Bot:
         results.append({"client_order_id": client_id, "symbol": symbol,
                         "side": side, "notional": body["notional"],
                         "http": status, "error": error,
+                        # Detail penolakan venue apa adanya (tanpa secret)
+                        # agar sebab 4xx tidak tersembunyi di heartbeat.
+                        "resp_message": str(payload.get("message")
+                                            or payload.get("detail")
+                                            or "")[:300] if status >= 400 else "",
                         "status": (payload.get("order") or {}).get("status")})
         return error
 
@@ -259,9 +270,16 @@ class Bot:
             if self.state.data["half_lock"].get(key):
                 scale = 0.5
             blocked = self.state.data["blocked"].setdefault(key, [])
+            # Guard exposure keras: gross di atas cap hanya boleh
+            # dikurangi menuju nol (buy menutup short berlebih),
+            # tidak ada entry/rebalance yang menaikkan gross.
+            gross_now = sum(abs(v) for v in positions.values())
+            reducing = gross_now > GROSS_CAP * equity
+            if reducing and not flatten:
+                note = note or "exposure_guard_reduce"
             for symbol, sign in TARGET_SIGN.items():
                 current = positions.get(symbol, 0.0)
-                if flatten or halted:
+                if flatten or halted or reducing:
                     target = 0.0
                 else:
                     target = sign * SYMBOL_WEIGHT * equity * scale / TRANCHES \

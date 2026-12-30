@@ -57,16 +57,32 @@ class TestTick(unittest.TestCase):
             "GET", "/v1/agents/kortopi-perps-steady/portfolio")
         self.assertEqual(status, 404)
 
-    def test_positions_market_value_signed_by_qty(self):
+    def test_positions_market_value_already_signed(self):
+        # Venue: market_value short sudah negatif. Jangan dikali
+        # tanda qty lagi (bug tanda ganda membengkakkan short).
         b = make_bot()
         signed = b._positions({"items": [
             {"symbol": "BTC-PERP.HYPERLIQUID", "qty": "0.5",
              "market_value": "4000"},
-            {"symbol": "HYPE-PERP.HYPERLIQUID", "qty": "-2",
-             "market_value": "4000"},
+            {"symbol": "HYPE-PERP.HYPERLIQUID", "qty": "-2519.02",
+             "market_value": "-164373.61"},
         ]})
         self.assertEqual(signed["BTC-PERP.HYPERLIQUID"], 4000.0)
-        self.assertEqual(signed["HYPE-PERP.HYPERLIQUID"], -4000.0)
+        self.assertEqual(signed["HYPE-PERP.HYPERLIQUID"], -164373.61)
+
+    def test_oversized_short_flattens_with_buy_not_sell(self):
+        # Regresi 422 order_refused: short ~160rb per simbol harus
+        # ditutup dengan BUY (mengurangi), bukan sell menambah short.
+        t = bot.MockTransport()
+        for symbol in ("HYPE-PERP.HYPERLIQUID", "XRP-PERP.HYPERLIQUID",
+                       "DOGE-PERP.HYPERLIQUID"):
+            t.positions[symbol] = {"qty": "-1", "market_value": "-160000"}
+        b = make_bot(t)
+        hb = b.tick(datetime(2026, 12, 30, 12, 33, tzinfo=timezone.utc))
+        self.assertTrue(hb["orders"])
+        for order in hb["orders"]:
+            self.assertEqual(order["side"], "buy")
+            self.assertLessEqual(float(order["notional"]), 0.24 * 100000)
 
     def test_tick_reads_account_and_positions_not_portfolio(self):
         paths = []
