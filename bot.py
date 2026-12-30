@@ -99,7 +99,13 @@ class CurlTransport:
                "-w", "\n%{http_code}", BASE + path]
         if body is not None:
             cmd += ["-d", json.dumps(body)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=self.timeout + 5)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=self.timeout + 5)
+        except subprocess.TimeoutExpired:
+            # Timeout subprocess adalah kegagalan transport biasa, bukan
+            # alasan tick crash tanpa heartbeat.
+            return 0, {"code": "transport_error", "message": "curl timeout"}
         out = proc.stdout
         if "\n" not in out:
             return 0, {"code": "transport_error", "message": proc.stderr.strip()[:200]}
@@ -157,14 +163,21 @@ class State:
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(self.data, f)
+            f.flush()
+            # fsync sebelum replace: counter client_order_id yang sudah
+            # "disimpan sebelum kirim" harus benar-benar tahan crash/power
+            # loss, bukan hanya ada di page cache.
+            os.fsync(f.fileno())
         os.replace(tmp, self.path)
 
 
 def fnum(v, default=0.0):
     try:
-        return float(v)
+        out = float(v)
     except (TypeError, ValueError):
         return default
+    # NaN/inf dari payload rusak tidak boleh merambat ke sizing order.
+    return out if math.isfinite(out) else default
 
 
 class Bot:
@@ -231,6 +244,11 @@ class Bot:
             heartbeat["note"] = f"account_http_{status}"
             return heartbeat
         equity = fnum(account.get("equity") or account.get("cash"), 100000.0)
+        if equity <= 0:
+            # Equity nol/negatif berarti payload akun tidak bisa dipercaya
+            # untuk sizing; jangan order dan jangan anchor PnL split.
+            heartbeat["note"] = "invalid_equity"
+            return heartbeat
         # PnL split diukur dari equity tick pertama split ini (akun tidak
         # menyediakan day_pnl); anchor disimpan agar brake/half-lock stabil.
         anchors = self.state.data.setdefault("split_start_equity", {})
