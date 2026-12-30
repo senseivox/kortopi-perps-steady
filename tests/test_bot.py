@@ -44,6 +44,50 @@ class TestTick(unittest.TestCase):
         total = sum(float(o["notional"]) for o in hb["orders"])
         self.assertLessEqual(total, 0.48 * 100000 + 1)
 
+    def test_mock_serves_account_and_positions_only(self):
+        t = bot.MockTransport()
+        status, account = t.request("GET", "/v1/account")
+        self.assertEqual(status, 200)
+        self.assertEqual(float(account["equity"]), 100000.0)
+        self.assertEqual(float(account["cash"]), 100000.0)
+        status, positions = t.request("GET", "/v1/positions")
+        self.assertEqual(status, 200)
+        self.assertEqual(positions, {"items": []})
+        status, _ = t.request(
+            "GET", "/v1/agents/kortopi-perps-steady/portfolio")
+        self.assertEqual(status, 404)
+
+    def test_positions_market_value_signed_by_qty(self):
+        b = make_bot()
+        signed = b._positions({"items": [
+            {"symbol": "BTC-PERP.HYPERLIQUID", "qty": "0.5",
+             "market_value": "4000"},
+            {"symbol": "HYPE-PERP.HYPERLIQUID", "qty": "-2",
+             "market_value": "4000"},
+        ]})
+        self.assertEqual(signed["BTC-PERP.HYPERLIQUID"], 4000.0)
+        self.assertEqual(signed["HYPE-PERP.HYPERLIQUID"], -4000.0)
+
+    def test_tick_reads_account_and_positions_not_portfolio(self):
+        paths = []
+
+        class RecordingTransport(bot.MockTransport):
+            def request(self, method, path, body=None):
+                paths.append(path)
+                return super().request(method, path, body)
+
+        b = make_bot(RecordingTransport())
+        hb = b.tick(datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc))
+        self.assertIn("/v1/account", paths)
+        self.assertIn("/v1/positions", paths)
+        self.assertFalse(any("portfolio" in p for p in paths))
+        self.assertEqual(hb["equity"], 100000.0)
+        self.assertEqual(len(hb["orders"]), 6)
+        # Tick kedua membaca posisi mock: short harus terbaca negatif.
+        hb2 = b.tick(datetime(2026, 12, 30, 12, 15, tzinfo=timezone.utc))
+        self.assertLess(hb2["positions"]["HYPE-PERP.HYPERLIQUID"], 0)
+        self.assertGreater(hb2["positions"]["BTC-PERP.HYPERLIQUID"], 0)
+
     def test_counter_unique_across_ticks(self):
         b = make_bot()
         first = b.tick(datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc))

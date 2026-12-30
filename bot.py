@@ -137,9 +137,18 @@ class MockTransport:
         self.orders = []
 
     def request(self, method, path, body=None):
+        if method == "GET" and path.startswith("/v1/account"):
+            return 200, {"equity": str(self.equity),
+                         "cash": str(self.equity)}
+        if method == "GET" and path.startswith("/v1/positions"):
+            return 200, {"items": [
+                {"symbol": symbol, "asset_class": "perp",
+                 "qty": "1" if fnum(p.get("market_value")) >= 0 else "-1",
+                 "market_value": str(abs(fnum(p.get("market_value"))))}
+                for symbol, p in self.positions.items()
+                if fnum(p.get("market_value"))]}
         if method == "GET":
-            return 200, {"equity": self.equity,
-                         "positions": dict(self.positions)}
+            return 404, {"code": "not_found"}
         self.orders.append(body)
         sign = 1 if body["side"] == "buy" else -1
         symbol = body["symbol"]
@@ -182,11 +191,14 @@ class Bot:
         self.commit8 = commit8
         self.state = state
 
-    def _positions(self, portfolio):
-        raw = portfolio.get("positions") or {}
-        if isinstance(raw, list):
-            raw = {p.get("symbol"): p for p in raw}
-        return {s: fnum(p.get("market_value")) for s, p in raw.items() if s}
+    def _positions(self, pos_resp):
+        raw = pos_resp.get("items", pos_resp.get("positions", [])) \
+            if isinstance(pos_resp, dict) else []
+        if isinstance(raw, dict):
+            raw = [{"symbol": s, **p} for s, p in raw.items()]
+        return {p["symbol"]: fnum(p.get("market_value"))
+                * (1 if fnum(p.get("qty")) >= 0 else -1)
+                for p in raw if isinstance(p, dict) and p.get("symbol")}
 
     def _place(self, symbol, side, notional, results):
         client_id = self.state.next_id(self.commit8)
@@ -212,13 +224,15 @@ class Bot:
     def tick(self, now=None):
         now = now or now_utc()
         key = split_key(now)
-        status, portfolio = self.t.request(
-            "GET", "/v1/agents/%s/portfolio" % HANDLE)
-        equity = fnum(portfolio.get("equity"))
-        positions = self._positions(portfolio)
+        status, account = self.t.request("GET", "/v1/account")
+        account = account if isinstance(account, dict) else {}
+        equity = fnum(account.get("equity") or account.get("cash"))
+        pos_status, pos_resp = (self.t.request("GET", "/v1/positions")
+                                if status == 200 else (0, {}))
+        positions = self._positions(pos_resp)
         results = []
         note = None
-        if status != 200 or equity <= 0:
+        if status != 200 or pos_status != 200 or equity <= 0:
             note = "portfolio_unreadable"
         else:
             start = self.state.data["split_start_equity"].setdefault(key, equity)
