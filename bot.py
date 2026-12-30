@@ -202,8 +202,11 @@ class Bot:
 
     def _place(self, symbol, side, notional, results):
         client_id = self.state.next_id(self.commit8)
-        body = {"symbol": symbol, "asset_class": "perp", "side": side,
-                "type": "market", "time_in_force": "day",
+        # Venue mencatat perp Hyperliquid sebagai asset_class "crypto"
+        # dengan time_in_force "gtc" (order terisi mf1.511c5cba.*);
+        # "perp"/"day" ditolak HTTP 400.
+        body = {"symbol": symbol, "asset_class": "crypto", "side": side,
+                "type": "market", "time_in_force": "gtc",
                 "extended_hours": False, "notional": repr(round(notional, 2)),
                 "client_order_id": client_id}
         status, payload = self.t.request("POST", "/v1/orders", body)
@@ -215,6 +218,9 @@ class Bot:
             if code in blob:
                 error = code
                 break
+        if error is None and status >= 400:
+            error = str(payload.get("code") or payload.get("error")
+                        or payload.get("message") or status)[:200]
         results.append({"client_order_id": client_id, "symbol": symbol,
                         "side": side, "notional": body["notional"],
                         "http": status, "error": error,
